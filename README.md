@@ -60,7 +60,7 @@ $ go tool cover -html=cover.out           # open annotated source in a browser
 
 ```
 $ checkzoneserial -h
-checkzoneserial, version 1.2.0
+checkzoneserial, version 1.2.1
 Usage: checkzoneserial [Options] <zone>
 
         Options:

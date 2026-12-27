@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -17,7 +18,7 @@ import (
 )
 
 // Version and Program name strings
-var Version = "1.2.0"
+var Version = "1.2.1"
 var progname = path.Base(os.Args[0])
 
 // Status codes
@@ -32,10 +33,12 @@ var StatusCode = map[int]string{
 // Concurrency limit
 const numParallel = 20
 
-// Request - request parameters
+// Request - request parameters. err is set (and nsip is nil) when the
+// nameserver's address lookup failed, so there is nothing to query.
 type Request struct {
 	nsname string
 	nsip   net.IP
+	err    error
 }
 
 // Response
@@ -142,6 +145,12 @@ func getIPAddresses(hostname string, rrtype uint16, opts Options) ([]net.IP, err
 		}
 		if response == nil {
 			return nil, fmt.Errorf("no response for %s %s", hostname, dns.TypeToString[rrtype])
+		}
+		// NOERROR with no matching records (NODATA) is fine: the name
+		// just has no addresses of this type. Any other rcode is an error.
+		if response.MsgHdr.Rcode != dns.RcodeSuccess {
+			return nil, fmt.Errorf("response code: %s",
+				dns.RcodeToString[response.MsgHdr.Rcode])
 		}
 		for _, rr := range response.Answer {
 			if rr.Header().Rrtype == rrtype {
@@ -267,6 +276,14 @@ func getRequests(nsNameList []string, opts *Options) []*Request {
 	var requests []*Request
 	var r *Request
 
+	var rrtypes []uint16
+	if !opts.V4Only {
+		rrtypes = append(rrtypes, dns.TypeAAAA)
+	}
+	if !opts.V6Only {
+		rrtypes = append(rrtypes, dns.TypeA)
+	}
+
 	sort.Strings(nsNameList)
 
 	for _, nsName := range nsNameList {
@@ -278,20 +295,28 @@ func getRequests(nsNameList []string, opts *Options) []*Request {
 			requests = append(requests, r)
 			continue
 		}
+		// A failed address lookup, or a name with no addresses at all,
+		// becomes an error request so it is reported rather than dropped.
 		aList = make([]net.IP, 0)
-		if !opts.V4Only {
-			ips, err := getIPAddresses(nsName, dns.TypeAAAA, *opts)
+		lookupFailed := false
+		for _, rrtype := range rrtypes {
+			ips, err := getIPAddresses(nsName, rrtype, *opts)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "Warning: %s AAAA lookup failed: %s\n", nsName, err)
+				lookupFailed = true
+				requests = append(requests, &Request{
+					nsname: nsName,
+					err: fmt.Errorf("%s lookup failed: %w",
+						dns.TypeToString[rrtype], err),
+				})
+				continue
 			}
 			aList = append(aList, ips...)
 		}
-		if !opts.V6Only {
-			ips, err := getIPAddresses(nsName, dns.TypeA, *opts)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Warning: %s A lookup failed: %s\n", nsName, err)
-			}
-			aList = append(aList, ips...)
+		if len(aList) == 0 && !lookupFailed {
+			requests = append(requests, &Request{
+				nsname: nsName,
+				err:    errors.New("no addresses found"),
+			})
 		}
 		for _, ip := range aList {
 			r = new(Request)
@@ -391,7 +416,12 @@ func (rn *Runner) getMasterSerial(zone string, opts *Options) error {
 func printResult(r *Response, opts *Options) {
 
 	if r.err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %s %s: couldn't obtain serial: %s\n", r.Nsname, r.ip, r.err.Error())
+		if r.ip == nil {
+			// Address lookup failure: there was no IP to query.
+			fmt.Fprintf(os.Stderr, "Error: %s %s\n", r.Nsname, r.err.Error())
+		} else {
+			fmt.Fprintf(os.Stderr, "Error: %s %s: couldn't obtain serial: %s\n", r.Nsname, r.ip, r.err.Error())
+		}
 		return
 	}
 	printSerialLine(false, r.Serial, r.Nsname, r.ip, r.resptime, r.Nsid, opts)
@@ -479,6 +509,11 @@ func (rn *Runner) run(zone string, opts Options) (int, string) {
 
 	go func() {
 		for _, x := range requests {
+			if x.err != nil {
+				// Address lookup failed: nothing to query, report it.
+				rn.results <- &Response{Nsname: x.nsname, err: x.err, Err: x.err.Error()}
+				continue
+			}
 			rn.wg.Add(1)
 			rn.tokens <- struct{}{}
 			go rn.getSerialAsync(zone, x.nsip, x.nsname, opts)
@@ -510,7 +545,7 @@ func (rn *Runner) run(zone string, opts Options) (int, string) {
 		sort.Sort(ByCanonicalOrder(nsnameList))
 		for _, nsname := range nsnameList {
 			responses := rn.ResponseByName[nsname]
-			sort.Sort(ByIPversion(responses))
+			sort.Stable(ByIPversion(responses))
 			for _, r := range responses {
 				if !opts.json {
 					printResult(&r, &opts)

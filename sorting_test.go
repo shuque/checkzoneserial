@@ -174,3 +174,17 @@ func TestByIPversion(t *testing.T) {
 		})
 	}
 }
+
+// Address lookup failures produce several responses with nil IPs for the
+// same name (one per address family). Less must be a strict ordering, so
+// two nil IPs compare as equal, letting a stable sort keep their order.
+func TestByIPversionNilIPsEqual(t *testing.T) {
+	s := ByIPversion{{ip: nil, Err: "AAAA lookup failed"}, {ip: nil, Err: "A lookup failed"}}
+	if s.Less(0, 1) || s.Less(1, 0) {
+		t.Errorf("Less with two nil IPs = (%v, %v), want (false, false)", s.Less(0, 1), s.Less(1, 0))
+	}
+	sort.Stable(s)
+	if s[0].Err != "AAAA lookup failed" || s[1].Err != "A lookup failed" {
+		t.Errorf("stable sort reordered nil-IP responses: %q, %q", s[0].Err, s[1].Err)
+	}
+}

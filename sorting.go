@@ -62,9 +62,10 @@ func (s ByIPversion) Swap(i, j int) {
 	s[i], s[j] = s[j], s[i]
 }
 func (s ByIPversion) Less(i, j int) bool {
-	// Handle nil IPs
+	// Nil IPs (address lookup failures) sort first and compare equal to
+	// each other.
 	if s[i].ip == nil {
-		return true
+		return s[j].ip != nil
 	}
 	if s[j].ip == nil {
 		return false

@@ -1187,3 +1187,327 @@ func TestPrintSerialLineNSID(t *testing.T) {
 	}
 }
 
+// lookupMockHandler acts as both recursive resolver and authoritative server
+// for tests of nameserver address resolution. records maps "name TYPE" (e.g.
+// "ns1.example.com. A") to rdata strings; rcodes maps "name TYPE" to an rcode
+// to return instead. SOA queries for any name are answered with serial.
+// Anything else gets NOERROR with an empty answer (NODATA).
+func lookupMockHandler(records map[string][]string, rcodes map[string]int, serial uint32) dns.Handler {
+	return dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+		q := r.Question[0]
+		key := q.Name + " " + dns.TypeToString[q.Qtype]
+		m := new(dns.Msg)
+		if rcode, ok := rcodes[key]; ok {
+			m.SetRcode(r, rcode)
+			w.WriteMsg(m)
+			return
+		}
+		m.SetReply(r)
+		if q.Qtype == dns.TypeSOA {
+			m.Answer = append(m.Answer, &dns.SOA{
+				Hdr:    dns.RR_Header{Name: q.Name, Rrtype: dns.TypeSOA, Class: dns.ClassINET, Ttl: 3600},
+				Ns:     "ns1.example.com.",
+				Mbox:   "admin.example.com.",
+				Serial: serial,
+			})
+		}
+		for _, rdata := range records[key] {
+			rr, err := dns.NewRR(key + " " + rdata)
+			if err != nil {
+				panic(err)
+			}
+			m.Answer = append(m.Answer, rr)
+		}
+		w.WriteMsg(m)
+	})
+}
+
+func TestGetIPAddressesRcodeErrors(t *testing.T) {
+	for _, rcode := range []int{dns.RcodeServerFailure, dns.RcodeNameError, dns.RcodeRefused} {
+		rcodeName := dns.RcodeToString[rcode]
+		t.Run(rcodeName, func(t *testing.T) {
+			server := newMockDNSServer(t, rcodeMockHandler(rcode))
+			defer server.close()
+			<-server.ready
+			host, port, _ := net.SplitHostPort(server.udpAddr)
+			opts := Options{
+				resolvers: []net.IP{net.ParseIP(host)},
+				Qopts: QueryOptions{
+					timeout: 2 * time.Second,
+					retries: 1,
+					bufsize: defaultBufsize,
+					port:    port,
+				},
+			}
+
+			ips, err := getIPAddresses("ns1.example.com.", dns.TypeA, opts)
+			if err == nil {
+				t.Fatalf("getIPAddresses() error = nil, want error for %s (ips = %v)", rcodeName, ips)
+			}
+			if !contains(err.Error(), rcodeName) {
+				t.Errorf("getIPAddresses() error = %q, want it to mention %s", err.Error(), rcodeName)
+			}
+		})
+	}
+
+	t.Run("NODATA is not an error", func(t *testing.T) {
+		server := newMockDNSServer(t, emptyAnswerMockHandler())
+		defer server.close()
+		<-server.ready
+		host, port, _ := net.SplitHostPort(server.udpAddr)
+		opts := Options{
+			resolvers: []net.IP{net.ParseIP(host)},
+			Qopts: QueryOptions{
+				timeout: 2 * time.Second,
+				retries: 1,
+				bufsize: defaultBufsize,
+				port:    port,
+			},
+		}
+		ips, err := getIPAddresses("ns1.example.com.", dns.TypeAAAA, opts)
+		if err != nil {
+			t.Fatalf("getIPAddresses() unexpected error for NODATA: %v", err)
+		}
+		if len(ips) != 0 {
+			t.Errorf("getIPAddresses() = %v, want no addresses", ips)
+		}
+	})
+}
+
+func TestGetRequestsLookupFailures(t *testing.T) {
+	server := newMockDNSServer(t, lookupMockHandler(
+		map[string][]string{
+			"good.example.com. A":    {"192.0.2.1"},
+			"good.example.com. AAAA": {"2001:db8::1"},
+			"partial.example.com. A": {"192.0.2.2"},
+			"v4only.example.com. A":  {"192.0.2.3"},
+		},
+		map[string]int{
+			"broken.example.com. A":     dns.RcodeServerFailure,
+			"broken.example.com. AAAA":  dns.RcodeServerFailure,
+			"partial.example.com. AAAA": dns.RcodeServerFailure,
+		},
+		0))
+	defer server.close()
+	<-server.ready
+
+	host, port, _ := net.SplitHostPort(server.udpAddr)
+	newOpts := func() *Options {
+		return &Options{
+			resolvers: []net.IP{net.ParseIP(host)},
+			Qopts: QueryOptions{
+				timeout: 2 * time.Second,
+				retries: 1,
+				bufsize: defaultBufsize,
+				port:    port,
+			},
+		}
+	}
+
+	// split separates requests into those with addresses and those
+	// carrying an address lookup error.
+	split := func(reqs []*Request) (ok, failed []*Request) {
+		for _, r := range reqs {
+			if r.err != nil {
+				failed = append(failed, r)
+			} else {
+				ok = append(ok, r)
+			}
+		}
+		return ok, failed
+	}
+
+	t.Run("SERVFAIL on both families yields an error request per family", func(t *testing.T) {
+		ok, failed := split(getRequests([]string{"broken.example.com."}, newOpts()))
+		if len(ok) != 0 {
+			t.Errorf("got %d requests with addresses, want 0", len(ok))
+		}
+		if len(failed) != 2 {
+			t.Fatalf("got %d failed requests, want 2 (A and AAAA)", len(failed))
+		}
+		var sawA, sawAAAA bool
+		for _, r := range failed {
+			if r.nsname != "broken.example.com." {
+				t.Errorf("failed request nsname = %q, want broken.example.com.", r.nsname)
+			}
+			if r.nsip != nil {
+				t.Errorf("failed request nsip = %v, want nil", r.nsip)
+			}
+			msg := r.err.Error()
+			if !contains(msg, "SERVFAIL") {
+				t.Errorf("failed request err = %q, want it to mention SERVFAIL", msg)
+			}
+			if contains(msg, "AAAA") {
+				sawAAAA = true
+			} else if contains(msg, "A ") {
+				sawA = true
+			}
+		}
+		if !sawA || !sawAAAA {
+			t.Errorf("failed requests: sawA=%v sawAAAA=%v, want both", sawA, sawAAAA)
+		}
+	})
+
+	t.Run("SERVFAIL on one family is flagged alongside the other's addresses", func(t *testing.T) {
+		ok, failed := split(getRequests([]string{"partial.example.com."}, newOpts()))
+		if len(ok) != 1 || !ok[0].nsip.Equal(net.ParseIP("192.0.2.2")) {
+			t.Errorf("requests with addresses = %v, want just 192.0.2.2", ok)
+		}
+		if len(failed) != 1 {
+			t.Fatalf("got %d failed requests, want 1 (AAAA)", len(failed))
+		}
+		if !contains(failed[0].err.Error(), "AAAA") {
+			t.Errorf("failed request err = %q, want it to mention AAAA", failed[0].err.Error())
+		}
+	})
+
+	t.Run("name with no addresses at all is flagged", func(t *testing.T) {
+		ok, failed := split(getRequests([]string{"empty.example.com."}, newOpts()))
+		if len(ok) != 0 {
+			t.Errorf("got %d requests with addresses, want 0", len(ok))
+		}
+		if len(failed) != 1 {
+			t.Fatalf("got %d failed requests, want 1", len(failed))
+		}
+		if !contains(failed[0].err.Error(), "no addresses found") {
+			t.Errorf("failed request err = %q, want 'no addresses found'", failed[0].err.Error())
+		}
+	})
+
+	t.Run("V6Only flags a name that has only IPv4 addresses", func(t *testing.T) {
+		opts := newOpts()
+		opts.V6Only = true
+		ok, failed := split(getRequests([]string{"v4only.example.com."}, opts))
+		if len(ok) != 0 {
+			t.Errorf("got %d requests with addresses, want 0", len(ok))
+		}
+		if len(failed) != 1 || !contains(failed[0].err.Error(), "no addresses found") {
+			t.Errorf("failed requests = %v, want one 'no addresses found'", failed)
+		}
+	})
+
+	t.Run("healthy name yields no error requests", func(t *testing.T) {
+		ok, failed := split(getRequests([]string{"good.example.com."}, newOpts()))
+		if len(ok) != 2 || len(failed) != 0 {
+			t.Errorf("got %d ok and %d failed requests, want 2 and 0", len(ok), len(failed))
+		}
+	})
+}
+
+// newLookupTestOptions starts a lookupMockHandler server on 127.0.0.1 that
+// serves the zone example.com. with nameservers good.example.com. (A record
+// 127.0.0.1, no AAAA) and broken.example.com. (SERVFAIL for A and AAAA). It
+// returns Options whose resolv.conf points at that server, so the full run()
+// path (NS lookup, address lookup, SOA query) goes through it.
+func newLookupTestOptions(t *testing.T) (*mockDNSServer, Options) {
+	server, host, port := newSharedPortMockServer(t, lookupMockHandler(
+		map[string][]string{
+			"example.com. NS":     {"good.example.com.", "broken.example.com."},
+			"good.example.com. A": {"127.0.0.1"},
+		},
+		map[string]int{
+			"broken.example.com. A":    dns.RcodeServerFailure,
+			"broken.example.com. AAAA": dns.RcodeServerFailure,
+		},
+		2024010100))
+
+	conf := t.TempDir() + "/resolv.conf"
+	if err := os.WriteFile(conf, []byte("nameserver "+host+"\n"), 0o644); err != nil {
+		t.Fatalf("writing resolv.conf: %v", err)
+	}
+	return server, Options{
+		resolvconf: conf,
+		Qopts: QueryOptions{
+			timeout: 2 * time.Second,
+			retries: 1,
+			bufsize: defaultBufsize,
+			port:    port,
+		},
+	}
+}
+
+// captureStderr redirects os.Stderr while fn runs and returns what was written.
+func captureStderr(t *testing.T, fn func()) string {
+	t.Helper()
+	old := os.Stderr
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	os.Stderr = w
+	fn()
+	w.Close()
+	os.Stderr = old
+	data, _ := io.ReadAll(r)
+	return string(data)
+}
+
+func TestRunNameserverLookupFailure(t *testing.T) {
+	t.Run("text output reports the failure and returns 2", func(t *testing.T) {
+		server, opts := newLookupTestOptions(t)
+		defer server.close()
+
+		rn := NewRunner()
+		var status int
+		var message string
+		stderr := captureStderr(t, func() {
+			captureStdout(t, func() {
+				status, message = rn.run("example.com.", opts)
+			})
+		})
+		if status != 2 {
+			t.Errorf("run() status = %d, want 2; message = %q", status, message)
+		}
+		if !contains(stderr, "broken.example.com.") || !contains(stderr, "SERVFAIL") {
+			t.Errorf("stderr = %q, want it to report broken.example.com. SERVFAIL", stderr)
+		}
+	})
+
+	t.Run("json output includes error entries and returns 2", func(t *testing.T) {
+		server, opts := newLookupTestOptions(t)
+		defer server.close()
+		opts.json = true
+		opts.sortresponse = true
+
+		rn := NewRunner()
+		var status int
+		var message string
+		out := captureStdout(t, func() {
+			status, message = rn.run("example.com.", opts)
+			rn.formatOutput(status, message, opts)
+		})
+		if status != 2 {
+			t.Errorf("run() status = %d, want 2; message = %q", status, message)
+		}
+
+		var parsed Output
+		if err := json.Unmarshal([]byte(out), &parsed); err != nil {
+			t.Fatalf("output is not valid JSON: %v\noutput: %s", err, out)
+		}
+		if parsed.Status != 2 {
+			t.Errorf("json status = %d, want 2", parsed.Status)
+		}
+		var good, broken int
+		for _, r := range parsed.Responses {
+			switch r.Nsname {
+			case "good.example.com.":
+				good++
+				if r.Err != "" || r.Serial != 2024010100 {
+					t.Errorf("good response = %+v, want serial 2024010100 and no error", r)
+				}
+			case "broken.example.com.":
+				broken++
+				if r.Nsip != "" {
+					t.Errorf("broken response ip = %q, want empty", r.Nsip)
+				}
+				if !contains(r.Err, "SERVFAIL") {
+					t.Errorf("broken response error = %q, want it to mention SERVFAIL", r.Err)
+				}
+			}
+		}
+		if good != 1 || broken != 2 {
+			t.Errorf("json responses: %d good, %d broken; want 1 and 2\noutput: %s", good, broken, out)
+		}
+	})
+}
+
